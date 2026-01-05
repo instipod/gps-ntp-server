@@ -108,7 +108,7 @@ func (g *GPSTime) Update(gpsTime time.Time) {
 	g.lastUpdate = time.Now()
 	g.valid = true
 
-	log.Printf("GPS time synchronized: %s", gpsTime.Format(time.RFC3339))
+	//log.Printf("GPS time synchronized: %s", gpsTime.Format(time.RFC3339))
 }
 
 func (g *GPSTime) UpdatePosition(lat, lon float64, latDir, lonDir string) {
@@ -432,21 +432,18 @@ func processGPGGA(sentence string) {
 
 	gpsTime.UpdateStatus(fixQuality, numSats, altitude, 0, 0)
 
-	// If we have a time in this sentence and a saved date, update GPS time
+	// If we have a time in this sentence and a saved date from RMC, update GPS time
 	timeStr := parts[1]
 	if len(timeStr) >= 6 && fixQuality > 0 {
 		lastKnownDateMu.RLock()
 		savedDate := lastKnownDate
 		lastKnownDateMu.RUnlock()
 
-		// If no saved date yet, use system date as fallback
+		// Only use GPS time if we have received a date from RMC
+		// Do NOT fall back to system date - it cannot be trusted
 		if savedDate.IsZero() {
-			now := time.Now().UTC()
-			savedDate = time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
-
-			lastKnownDateMu.Lock()
-			lastKnownDate = savedDate
-			lastKnownDateMu.Unlock()
+			// No RMC received yet, cannot construct valid timestamp
+			return
 		}
 
 		// Parse time
@@ -530,21 +527,16 @@ func processGNGLL(sentence string) {
 		return
 	}
 
-	// Get saved date or use system date
+	// Get saved date from RMC
 	lastKnownDateMu.RLock()
 	savedDate := lastKnownDate
 	lastKnownDateMu.RUnlock()
 
-	// If no saved date yet, use system date as fallback
+	// Only use GPS time if we have received a date from RMC
+	// Do NOT fall back to system date - it cannot be trusted
 	if savedDate.IsZero() {
-		now := time.Now().UTC()
-		savedDate = time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
-
-		lastKnownDateMu.Lock()
-		lastKnownDate = savedDate
-		lastKnownDateMu.Unlock()
-
-		log.Printf("GNGLL: No date from RMC yet, using system date: %s", savedDate.Format("2006-01-02"))
+		log.Printf("GNGLL: No date from RMC yet, waiting for RMC sentence with date")
+		return
 	}
 
 	// Parse time
