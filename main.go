@@ -107,7 +107,7 @@ func (g *GPSTime) Update(gpsTime time.Time) {
 	g.lastUpdate = time.Now()
 	g.valid = true
 
-	//log.Printf("GPS time synchronized: %s", gpsTime.Format(time.RFC3339))
+	log.Printf("GPS time synchronized: %s", gpsTime.Format(time.RFC3339))
 }
 
 func (g *GPSTime) UpdatePosition(lat, lon float64, latDir, lonDir string) {
@@ -214,6 +214,12 @@ var (
 	satellitesUsed = make(map[int]bool)           // PRN -> Used in solution
 )
 
+// Date tracking for GPS receivers that separate date and time
+var (
+	lastKnownDateMu sync.RWMutex
+	lastKnownDate   time.Time // Stores last valid date from RMC or system date
+)
+
 func main() {
 	// Get GPS TCP address from environment
 	gpsHost := os.Getenv("GPS_HOST")
@@ -265,6 +271,15 @@ func gpsReader(addr string) {
 		}
 
 		log.Printf("Connected to GPS source")
+
+		// Send newline to trigger NMEA output from some GPS servers
+		// Some GPS servers (like gpsd) need a newline to start sending data
+		_, err = conn.Write([]byte("\n"))
+		if err != nil {
+			log.Printf("Warning: Failed to send initial newline to GPS: %v", err)
+			// Continue anyway - not all GPS servers need this
+		}
+
 		gpsTime.SetConnected(true)
 
 		scanner := bufio.NewScanner(conn)
@@ -298,6 +313,11 @@ func processNMEA(sentence string) {
 	// Process GPGGA for detailed position and satellite info
 	if strings.HasPrefix(sentence, "$GPGGA") || strings.HasPrefix(sentence, "$GNGGA") {
 		processGPGGA(sentence)
+	}
+
+	// Process GNGLL for position and time (no date)
+	if strings.HasPrefix(sentence, "$GPGLL") || strings.HasPrefix(sentence, "$GNGLL") {
+		processGNGLL(sentence)
 	}
 
 	// Process GPGSV for satellites in view
@@ -358,6 +378,11 @@ func processGPRMC(sentence string) {
 	// Create UTC time
 	gpsTimeValue := time.Date(year, time.Month(month), day, hour, minute, second, nanosec, time.UTC)
 
+	// Save the date for use by other sentences that don't include it
+	lastKnownDateMu.Lock()
+	lastKnownDate = time.Date(year, time.Month(month), day, 0, 0, 0, 0, time.UTC)
+	lastKnownDateMu.Unlock()
+
 	// Update global GPS time
 	gpsTime.Update(gpsTimeValue)
 
@@ -404,6 +429,44 @@ func processGPGGA(sentence string) {
 	}
 
 	gpsTime.UpdateStatus(fixQuality, numSats, altitude, 0, 0)
+
+	// If we have a time in this sentence and a saved date, update GPS time
+	timeStr := parts[1]
+	if len(timeStr) >= 6 && fixQuality > 0 {
+		lastKnownDateMu.RLock()
+		savedDate := lastKnownDate
+		lastKnownDateMu.RUnlock()
+
+		// If no saved date yet, use system date as fallback
+		if savedDate.IsZero() {
+			now := time.Now().UTC()
+			savedDate = time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+
+			lastKnownDateMu.Lock()
+			lastKnownDate = savedDate
+			lastKnownDateMu.Unlock()
+		}
+
+		// Parse time
+		hour, _ := strconv.Atoi(timeStr[0:2])
+		minute, _ := strconv.Atoi(timeStr[2:4])
+		second, _ := strconv.Atoi(timeStr[4:6])
+
+		// Parse fractional seconds if present
+		var nanosec int
+		if len(timeStr) > 7 && timeStr[6] == '.' {
+			fracStr := timeStr[7:]
+			if frac, err := strconv.ParseFloat("0."+fracStr, 64); err == nil {
+				nanosec = int(frac * 1e9)
+			}
+		}
+
+		// Combine saved date with current time
+		gpsTimeValue := time.Date(savedDate.Year(), savedDate.Month(), savedDate.Day(),
+			hour, minute, second, nanosec, time.UTC)
+
+		gpsTime.Update(gpsTimeValue)
+	}
 }
 
 func parseCoordinate(coord string) float64 {
@@ -435,6 +498,72 @@ func parseCoordinate(coord string) float64 {
 
 	// Convert to decimal degrees
 	return degrees + minutes/60.0
+}
+
+func processGNGLL(sentence string) {
+	// Parse GNGLL sentence
+	// Format: $GNGLL,ddmm.mm,N,dddmm.mm,E,hhmmss.ss,A,A*hh
+	// Example: $GNGLL,3723.2475,N,12158.3416,W,161229.487,A,A*41
+	parts := strings.Split(sentence, ",")
+	if len(parts) < 7 {
+		return
+	}
+
+	// Check status - field 6 should be 'A' for valid
+	status := parts[6]
+	if status != "A" {
+		return
+	}
+
+	// Parse position
+	lat := parseCoordinate(parts[1])
+	latDir := parts[2]
+	lon := parseCoordinate(parts[3])
+	lonDir := parts[4]
+	gpsTime.UpdatePosition(lat, lon, latDir, lonDir)
+
+	// Parse time (field 5)
+	timeStr := parts[5]
+	if len(timeStr) < 6 {
+		return
+	}
+
+	// Get saved date or use system date
+	lastKnownDateMu.RLock()
+	savedDate := lastKnownDate
+	lastKnownDateMu.RUnlock()
+
+	// If no saved date yet, use system date as fallback
+	if savedDate.IsZero() {
+		now := time.Now().UTC()
+		savedDate = time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+
+		lastKnownDateMu.Lock()
+		lastKnownDate = savedDate
+		lastKnownDateMu.Unlock()
+
+		log.Printf("GNGLL: No date from RMC yet, using system date: %s", savedDate.Format("2006-01-02"))
+	}
+
+	// Parse time
+	hour, _ := strconv.Atoi(timeStr[0:2])
+	minute, _ := strconv.Atoi(timeStr[2:4])
+	second, _ := strconv.Atoi(timeStr[4:6])
+
+	// Parse fractional seconds if present
+	var nanosec int
+	if len(timeStr) > 7 && timeStr[6] == '.' {
+		fracStr := timeStr[7:]
+		if frac, err := strconv.ParseFloat("0."+fracStr, 64); err == nil {
+			nanosec = int(frac * 1e9)
+		}
+	}
+
+	// Combine saved date with current time
+	gpsTimeValue := time.Date(savedDate.Year(), savedDate.Month(), savedDate.Day(),
+		hour, minute, second, nanosec, time.UTC)
+
+	gpsTime.Update(gpsTimeValue)
 }
 
 func processGPGSV(sentence string) {
