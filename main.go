@@ -108,7 +108,7 @@ func (g *GPSTime) Update(gpsTime time.Time) {
 	g.lastUpdate = time.Now()
 	g.valid = true
 
-	log.Printf("GPS time synchronized: %s", gpsTime.Format(time.RFC3339))
+	//log.Printf("GPS time synchronized: %s", gpsTime.Format(time.RFC3339))
 }
 
 func (g *GPSTime) UpdatePosition(lat, lon float64, latDir, lonDir string) {
