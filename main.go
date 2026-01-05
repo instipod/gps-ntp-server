@@ -108,7 +108,7 @@ func (g *GPSTime) Update(gpsTime time.Time) {
 	g.lastUpdate = time.Now()
 	g.valid = true
 
-	//log.Printf("GPS time synchronized: %s", gpsTime.Format(time.RFC3339))
+	log.Printf("GPS time synchronized: %s", gpsTime.Format(time.RFC3339))
 }
 
 func (g *GPSTime) UpdatePosition(lat, lon float64, latDir, lonDir string) {
@@ -210,9 +210,10 @@ var gpsTime = &GPSTime{}
 
 // Satellite tracking state
 var (
-	satellitesMu   sync.RWMutex
-	satellitesMap  = make(map[int]*SatelliteInfo) // PRN -> SatelliteInfo
-	satellitesUsed = make(map[int]bool)           // PRN -> Used in solution
+	satellitesMu    sync.RWMutex
+	satellitesMap   = make(map[int]*SatelliteInfo) // PRN -> SatelliteInfo
+	satellitesUsed  = make(map[int]bool)           // PRN -> Used in solution
+	lastGSASystemID int                            // Track last GSA system ID to detect new cycle
 )
 
 // Date tracking for GPS receivers that separate date and time
@@ -588,15 +589,6 @@ func processGPGSV(sentence string) {
 	satellitesMu.Lock()
 	defer satellitesMu.Unlock()
 
-	// If this is the first message of a GSV cycle, reset the used flags
-	// This ensures we start fresh for each update cycle
-	if messageNum == 1 {
-		// Reset all "used" flags in existing satellites
-		for _, sat := range satellitesMap {
-			sat.Used = false
-		}
-	}
-
 	for i := 4; i+3 < len(parts); i += 4 {
 		prnStr := parts[i]
 		elvStr := parts[i+1]
@@ -646,8 +638,9 @@ func processGPGSV(sentence string) {
 
 func processGPGSA(sentence string) {
 	// Parse GPGSA sentence
-	// Format: $GPGSA,mode,fixType,prn1,prn2,...,prn12,pdop,hdop,vdop*hh
-	// Example: $GPGSA,A,3,01,02,03,04,05,06,07,08,09,10,11,12,1.0,0.5,0.8*3D
+	// Format: $GPGSA,mode,fixType,prn1,prn2,...,prn12,pdop,hdop,vdop,systemID*hh
+	// Example: $GPGSA,A,3,01,02,03,04,05,06,07,08,09,10,11,12,1.0,0.5,0.8,1*3D
+	// System ID: 1=GPS, 2=GLONASS, 3=Galileo, 4=BeiDou, 5=QZSS
 	// Note: Modern GNSS receivers send multiple GSA sentences, one per constellation
 	parts := strings.Split(sentence, ",")
 	if len(parts) < 18 {
@@ -657,11 +650,22 @@ func processGPGSA(sentence string) {
 	satellitesMu.Lock()
 	defer satellitesMu.Unlock()
 
-	// Don't clear satellitesUsed - we need to accumulate from multiple GNGSA sentences
-	// Only initialize if empty (first sentence of the cycle)
-	if satellitesUsed == nil {
+	// Extract system ID if present (last field before checksum in NMEA 4.10+)
+	systemID := 0
+	if len(parts) > 17 {
+		// Remove checksum if present
+		systemIDStr := strings.Split(parts[17], "*")[0]
+		if systemIDStr != "" {
+			systemID, _ = strconv.Atoi(systemIDStr)
+		}
+	}
+
+	// If we see system ID 1 (GPS), it's typically the first in the cycle
+	// Reset the used satellites map to start fresh
+	if systemID == 1 || (systemID != 0 && systemID < lastGSASystemID) {
 		satellitesUsed = make(map[int]bool)
 	}
+	lastGSASystemID = systemID
 
 	// PRNs of satellites used are in fields 3-14 (indices 2-13)
 	for i := 2; i < 14 && i < len(parts); i++ {
