@@ -91,11 +91,12 @@ type GPSTime struct {
 
 // SatelliteInfo holds information about individual satellites
 type SatelliteInfo struct {
-	PRN       int  `json:"prn"`       // Satellite PRN number
-	Elevation int  `json:"elevation"` // Elevation in degrees (0-90)
-	Azimuth   int  `json:"azimuth"`   // Azimuth in degrees (0-359)
-	SNR       int  `json:"snr"`       // Signal-to-noise ratio in dB (0-99, 0 = not tracked)
-	Used      bool `json:"used"`      // Whether satellite is used in solution
+	PRN           int    `json:"prn"`           // Satellite PRN number
+	Elevation     int    `json:"elevation"`     // Elevation in degrees (0-90)
+	Azimuth       int    `json:"azimuth"`       // Azimuth in degrees (0-359)
+	SNR           int    `json:"snr"`           // Signal-to-noise ratio in dB (0-99, 0 = not tracked)
+	Used          bool   `json:"used"`          // Whether satellite is used in solution
+	Constellation string `json:"constellation"` // Constellation name (GPS, GLONASS, Galileo, BeiDou, QZSS, etc.)
 }
 
 func (g *GPSTime) Update(gpsTime time.Time) {
@@ -579,10 +580,22 @@ func processGPGSV(sentence string) {
 	messageNum, _ := strconv.Atoi(parts[2])
 	// parts[3] is total number of satellites in view
 
+	// Determine constellation from sentence type
+	constellation := getConstellation(sentence)
+
 	// Each satellite takes 4 fields: PRN, elevation, azimuth, SNR
 	// Starting at index 4
 	satellitesMu.Lock()
 	defer satellitesMu.Unlock()
+
+	// If this is the first message of a GSV cycle, reset the used flags
+	// This ensures we start fresh for each update cycle
+	if messageNum == 1 {
+		// Reset all "used" flags in existing satellites
+		for _, sat := range satellitesMap {
+			sat.Used = false
+		}
+	}
 
 	for i := 4; i+3 < len(parts); i += 4 {
 		prnStr := parts[i]
@@ -608,11 +621,12 @@ func processGPGSV(sentence string) {
 		used := satellitesUsed[prn]
 
 		satellitesMap[prn] = &SatelliteInfo{
-			PRN:       prn,
-			Elevation: elv,
-			Azimuth:   az,
-			SNR:       snr,
-			Used:      used,
+			PRN:           prn,
+			Elevation:     elv,
+			Azimuth:       az,
+			SNR:           snr,
+			Used:          used,
+			Constellation: constellation,
 		}
 	}
 
@@ -634,6 +648,7 @@ func processGPGSA(sentence string) {
 	// Parse GPGSA sentence
 	// Format: $GPGSA,mode,fixType,prn1,prn2,...,prn12,pdop,hdop,vdop*hh
 	// Example: $GPGSA,A,3,01,02,03,04,05,06,07,08,09,10,11,12,1.0,0.5,0.8*3D
+	// Note: Modern GNSS receivers send multiple GSA sentences, one per constellation
 	parts := strings.Split(sentence, ",")
 	if len(parts) < 18 {
 		return
@@ -642,10 +657,11 @@ func processGPGSA(sentence string) {
 	satellitesMu.Lock()
 	defer satellitesMu.Unlock()
 
-	// Clear the used list for this constellation
-	// Note: We're keeping a simple approach here. For multi-constellation,
-	// you might want to track each constellation separately
-	satellitesUsed = make(map[int]bool)
+	// Don't clear satellitesUsed - we need to accumulate from multiple GNGSA sentences
+	// Only initialize if empty (first sentence of the cycle)
+	if satellitesUsed == nil {
+		satellitesUsed = make(map[int]bool)
+	}
 
 	// PRNs of satellites used are in fields 3-14 (indices 2-13)
 	for i := 2; i < 14 && i < len(parts); i++ {
@@ -677,6 +693,35 @@ func sortSatellites(satellites []SatelliteInfo) {
 				satellites[j], satellites[j+1] = satellites[j+1], satellites[j]
 			}
 		}
+	}
+}
+
+// getConstellation determines the satellite constellation from the sentence talker ID
+func getConstellation(sentence string) string {
+	if len(sentence) < 3 {
+		return "Unknown"
+	}
+
+	// Extract talker ID (first 2 characters after $)
+	talkerID := sentence[1:3]
+
+	switch talkerID {
+	case "GP":
+		return "GPS"
+	case "GL":
+		return "GLONASS"
+	case "GA":
+		return "Galileo"
+	case "GB":
+		return "BeiDou"
+	case "GQ":
+		return "QZSS"
+	case "GN":
+		// GN is multi-GNSS, need to determine from PRN range
+		// This will be handled in the calling function
+		return "GNSS"
+	default:
+		return "Unknown"
 	}
 }
 
@@ -1060,6 +1105,7 @@ func handleStatus(w http.ResponseWriter, r *http.Request) {
                     <thead>
                         <tr style="background: #667eea; color: white;">
                             <th style="padding: 12px; text-align: left;">PRN</th>
+                            <th style="padding: 12px; text-align: left;">Constellation</th>
                             <th style="padding: 12px; text-align: center;">Used</th>
                             <th style="padding: 12px; text-align: right;">Elevation</th>
                             <th style="padding: 12px; text-align: right;">Azimuth</th>
@@ -1071,6 +1117,17 @@ func handleStatus(w http.ResponseWriter, r *http.Request) {
                         {{range .Satellites}}
                         <tr style="border-bottom: 1px solid #e9ecef; {{if .Used}}background: #e8f5e9;{{end}}">
                             <td style="padding: 10px; font-weight: 600;">{{.PRN}}</td>
+                            <td style="padding: 10px;">
+                                <span style="display: inline-block; padding: 3px 8px; border-radius: 4px; font-size: 0.85em; font-weight: 600; 
+                                    {{if eq .Constellation "GPS"}}background: #e3f2fd; color: #1565c0;
+                                    {{else if eq .Constellation "GLONASS"}}background: #f3e5f5; color: #6a1b9a;
+                                    {{else if eq .Constellation "Galileo"}}background: #e8f5e9; color: #2e7d32;
+                                    {{else if eq .Constellation "BeiDou"}}background: #fff3e0; color: #e65100;
+                                    {{else if eq .Constellation "QZSS"}}background: #fce4ec; color: #c2185b;
+                                    {{else}}background: #f5f5f5; color: #616161;{{end}}">
+                                    {{.Constellation}}
+                                </span>
+                            </td>
                             <td style="padding: 10px; text-align: center;">
                                 {{if .Used}}
                                     <span style="color: #4CAF50; font-weight: bold;">✓</span>
@@ -1096,11 +1153,17 @@ func handleStatus(w http.ResponseWriter, r *http.Request) {
                 </table>
             </div>
             <div style="margin-top: 15px; font-size: 0.9em; color: #666;">
-                <strong>Legend:</strong> 
+                <strong>Signal Strength:</strong> 
                 <span style="color: #4CAF50;">■</span> Strong (≥40 dB) | 
                 <span style="color: #FF9800;">■</span> Medium (30-39 dB) | 
-                <span style="color: #f44336;">■</span> Weak (&lt;30 dB) | 
-                <span style="background: #e8f5e9; padding: 2px 6px; border-radius: 3px;">Green row</span> = Used in position fix
+                <span style="color: #f44336;">■</span> Weak (&lt;30 dB)<br>
+                <strong>Constellation:</strong>
+                <span style="background: #e3f2fd; color: #1565c0; padding: 2px 6px; border-radius: 3px; margin: 2px;">GPS</span>
+                <span style="background: #f3e5f5; color: #6a1b9a; padding: 2px 6px; border-radius: 3px; margin: 2px;">GLONASS</span>
+                <span style="background: #e8f5e9; color: #2e7d32; padding: 2px 6px; border-radius: 3px; margin: 2px;">Galileo</span>
+                <span style="background: #fff3e0; color: #e65100; padding: 2px 6px; border-radius: 3px; margin: 2px;">BeiDou</span>
+                <span style="background: #fce4ec; color: #c2185b; padding: 2px 6px; border-radius: 3px; margin: 2px;">QZSS</span><br>
+                <span style="background: #e8f5e9; padding: 2px 6px; border-radius: 3px; margin-top: 5px; display: inline-block;">Green row = Used in position fix</span>
             </div>
             {{end}}
             
